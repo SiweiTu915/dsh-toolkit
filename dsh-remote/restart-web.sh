@@ -3,8 +3,11 @@
 #
 # 为什么需要它：直接再敲一遍启动命令很常见的结果是
 #   EADDRINUSE 127.0.0.1:3080 → 新进程退出 → 你以为重启了，其实还是旧进程。
-# 这个脚本先**停干净**（TERM → 等 → KILL），确认端口真的空了，再起新的，
+# 这个脚本先**停干净 dsh web 本体**（TERM → 等 → KILL），确认回环端口能复用，再起新的，
 # 并检查新进程是否真的活着。
+#
+# 注意 3080 上有两个监听者：dsh web 本体（127.0.0.1）和 lan-forward 转发器
+# （0.0.0.0，launchd KeepAlive 托管）。转发器杀掉会被立刻拉起，本脚本不碰它。
 #
 # 用法：
 #   ./restart-web.sh            # 重启 3080
@@ -23,13 +26,28 @@ holders() {
   lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null | sort -u
 }
 
+# 本脚本启动的 dsh web 不传 --host，只绑回环；3080 上另有 lan-forward 转发器
+# （launchd KeepAlive 托管，绑 0.0.0.0）与它共享该端口。转发器绝不能停：杀了会被
+# launchd 立刻拉起（新 pid），脚本就永远等不到"端口空闲"，只好放弃启动。
+# 所以「停」和「等端口空」都只看回环那一侧。
+app_holders() {
+  lsof -nP -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null \
+    | awk -v port="$PORT" '$9 == "127.0.0.1:" port {print $2}' \
+    | sort -u
+}
+
 show() {
-  local pids
-  pids="$(holders)"
-  if [ -z "$pids" ]; then
+  local app fwd
+  app="$(app_holders)"
+  fwd="$(holders)"
+  if [ -z "$fwd" ]; then
     echo "  端口 ${PORT}：空闲"
+    return
+  fi
+  if [ -n "$app" ]; then
+    echo "  端口 ${PORT}：dsh web → ${app}"
   else
-    echo "  端口 ${PORT}：被占用 → ${pids}"
+    echo "  端口 ${PORT}：只有转发器 → ${fwd}（保持运行）"
   fi
 }
 
@@ -40,36 +58,36 @@ if [ "$STATUS_ONLY" = "1" ]; then
   exit 0
 fi
 
-# 1) 停：TERM，等最多 10 秒，再 KILL 兜底
-pids="$(holders)"
+# 1) 停：TERM，等最多 10 秒，再 KILL 兜底（只停 dsh web 本体，转发器不动）
+pids="$(app_holders)"
 if [ -n "$pids" ]; then
   echo "== 停止 =="
   # shellcheck disable=SC2086
   kill -TERM $pids 2>/dev/null || true
   for _ in $(seq 1 20); do
-    [ -z "$(holders)" ] && break
+    [ -z "$(app_holders)" ] && break
     sleep 0.5
   done
-  pids="$(holders)"
+  pids="$(app_holders)"
   if [ -n "$pids" ]; then
-    echo "  还有进程不退，改为 KILL: $pids"
+    echo "  还有 dsh web 进程不退，改为 KILL: $pids"
     # shellcheck disable=SC2086
     kill -KILL $pids 2>/dev/null || true
     sleep 1
   fi
 fi
 
-# 2) 确认端口真的空了 —— 这一步不做，就会出现"以为重启了"
+# 2) 确认 dsh web 真的退了 —— 这一步不做，就会出现"以为重启了"
 for _ in $(seq 1 10); do
-  [ -z "$(holders)" ] && break
+  [ -z "$(app_holders)" ] && break
   sleep 0.5
 done
-if [ -n "$(holders)" ]; then
-  echo "✗ 端口 ${PORT} 仍被占用，放弃启动（避免又起一个立刻退出的进程）"
+if [ -n "$(app_holders)" ]; then
+  echo "✗ dsh web 仍占着 ${PORT}，放弃启动（避免又起一个立刻退出的进程）"
   show
   exit 1
 fi
-echo "  已确认端口空闲"
+echo "  dsh web 已退出，回环端口可复用"
 
 # 3) 起
 STAMP="$(date +%Y%m%dT%H%M%S)"
@@ -85,10 +103,17 @@ fi
 # 显式声明为受信主机。IP 变了这里会跟着变，不需要手改。
 LAN_IP="$(/usr/sbin/ipconfig getifaddr en0 2>/dev/null || true)"
 LOCAL_IPS="$(ifconfig 2>/dev/null | awk '/inet /{print $2}' | grep -v '^127\.' | sort -u)"
+LOCAL_NAME="$(scutil --get LocalHostName 2>/dev/null || true)"
 TRUST_ARGS=()
 for ip in $LOCAL_IPS; do
   TRUST_ARGS+=(--trusted-host "${ip}:${PORT}")
 done
+# 也要信任 mDNS 名字：从别的电脑用 <name>.local 访问时，Host 是名字而不是 IP，
+# 围栏会 403（实测），表现是页面能开但前端一直「重新连接」。
+if [ -n "$LOCAL_NAME" ]; then
+  TRUST_ARGS+=(--trusted-host "${LOCAL_NAME}.local:${PORT}")
+  TRUST_ARGS+=(--trusted-host "${LOCAL_NAME}:${PORT}")
+fi
 if [ -n "$LOCAL_IPS" ]; then
   echo "  已声明受信 authority: $(echo $LOCAL_IPS | tr ' ' ',')  (端口 ${PORT})"
 else
@@ -107,11 +132,11 @@ for _ in $(seq 1 40); do
     tail -20 "$LOG" | sed 's/^/    /'
     exit 1
   fi
-  [ -n "$(holders)" ] && break
+  [ -n "$(app_holders)" ] && break
 done
 
-if [ -z "$(holders)" ]; then
-  echo "✗ 等了 20 秒端口仍未监听，请看日志:"
+if [ -z "$(app_holders)" ]; then
+  echo "✗ 等了 20 秒 dsh web 仍未监听回环 ${PORT}，请看日志:"
   tail -20 "$LOG" | sed 's/^/    /'
   exit 1
 fi
