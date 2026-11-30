@@ -126,7 +126,14 @@ const server = createServer((client) => {
   upstream.on("close", shutdown);
 });
 
+// 连接上限：超过就干净地拒掉，而不是把 fd 耗到 EMFILE（实测浏览器重连风暴会打满）
+server.maxConnections = 512;
+
 server.on("error", (error) => {
+  if (error.code === "EMFILE") {
+    log(`⚠ 文件描述符耗尽（已有 ${connections} 次连接），本连接丢弃`);
+    return;
+  }
   console.error(`✗ 监听 ${listenHost}:${listenPort} 失败：${error.code ?? error.message}`);
   if (error.code === "EADDRINUSE") console.error("  端口已被占用（可能已经起过一个转发器）");
   process.exit(1);
