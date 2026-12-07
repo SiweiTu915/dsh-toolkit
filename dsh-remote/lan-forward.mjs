@@ -133,95 +133,146 @@ const HEAD_END = Buffer.from("\r\n\r\n", "latin1");
 const server = createServer((client) => {
   connections += 1;
   const id = connections;
-  const upstream = createConnection({ host: targetHost, port: targetPort });
   let closed = false;
   const shutdown = () => {
     if (closed) return;
     closed = true;
     client.destroy();
-    upstream.destroy();
   };
   client.on("error", () => shutdown());
-  upstream.on("error", (error) => {
+
+  /** 该连接是否在看 /api/file（需要补 Content-Disposition）。 */
+  let wantAttachment = false;
+  let fileName = "download";
+  let method = "GET";
+  let requestPath = "/";
+  let hostHeader = `${targetHost}:${targetPort}`;
+  let rawHead = ""; // 原始请求头：跟随 3xx 时要连 Cookie 一起重放，否则会 401
+  let followed = 0; // 已经跟随的 3xx 次数（防循环）
+  let following = false; // 正在跟随 3xx：此时上游关闭不应结束客户端
+
+  /** 当前上游连接（可能因为跟随 302 被替换）。 */
+  let upstream = null;
+
+  /**
+   * 把一条上游连接接到客户端上；解析第一个响应头，
+   * · 是 /api/file 的 3xx → **替客户端跟随**（浏览器不跟时下载就断在这里）
+   * · 是 /api/file 的 200 → 补 Content-Disposition
+   */
+  function attach(conn) {
+    upstream = conn;
+    let buffer = Buffer.alloc(0);
+    let headDone = false;
+
+    const onData = (chunk) => {
+      if (headDone) { client.write(chunk); return; }
+      buffer = Buffer.concat([buffer, chunk]);
+      const end = findHeadEnd(buffer);
+      if (end === -1) return;
+      const head = buffer.subarray(0, end).toString("latin1");
+      const body = buffer.subarray(end + HEAD_END.length);
+      buffer = Buffer.alloc(0);
+      headDone = true;
+
+      const status = Number(/^HTTP\/1\.[01] (\d{3})/u.exec(head)?.[1] ?? 0);
+      const location = /^location:[ \t]*(\S+)/imu.exec(head)?.[1];
+
+      if (wantAttachment && status >= 300 && status < 400 && location !== undefined && followed < 3) {
+        followed += 1;
+        following = true;   // 关键：别让被 destroy 的上游把客户端也带走
+        conn.destroy();
+        let next;
+        try {
+          next = new URL(location, `http://${hostHeader}${requestPath}`);
+        } catch {
+          log(`#${id} 3xx 的 Location 无法解析：${location}`);
+          client.end(`HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n`);
+          return;
+        }
+        const nextPath = `${next.pathname}${next.search}`;
+        const nextUpstream = createConnection({ host: targetHost, port: targetPort });
+        nextUpstream.on("error", (error) => {
+          log(`#${id} 跟随 3xx 失败 — ${error.code ?? error.message}`);
+          shutdown();
+        });
+        nextUpstream.on("connect", () => {
+          const lines = rawHead.split("\r\n");
+          if (lines.length > 0) lines[0] = `${method} ${nextPath} HTTP/1.1`;
+          const kept = lines.filter((l, i) => i === 0 || !/^connection:/iu.test(l));
+          kept.push("Connection: close");
+          nextUpstream.write(`${kept.join("\r\n")}\r\n\r\n`);
+        });
+        nextUpstream.on("close", () => { try { client.end(); } catch { /* 已关 */ } });
+        attach(nextUpstream);
+        return;
+      }
+
+      let outHead = head;
+      if (wantAttachment && status === 200 && !/content-disposition:/iu.test(head)) {
+        const encoded = encodeURIComponent(fileName).replace(/'/gu, "%27");
+        outHead += `\r\nContent-Disposition: attachment; filename*=UTF-8''${encoded}`;
+      }
+      const separator = outHead === head ? HEAD_END : Buffer.from("\r\n\r\n", "latin1");
+      client.write(Buffer.concat([Buffer.from(outHead, "latin1"), separator, body]));
+    };
+
+    conn.on("data", onData);
+    conn.on("error", (error) => {
+      log(`#${id} 上游错误 — ${error.code ?? error.message}`);
+      shutdown();
+    });
+  }
+
+  const first = createConnection({ host: targetHost, port: targetPort });
+  first.on("error", (error) => {
     log(`#${id} 连不上 ${targetHost}:${targetPort} — ${error.code ?? error.message}`);
     shutdown();
   });
+  first.on("close", () => { if (!following) { try { client.end(); } catch { /* 已关 */ } } });
 
-  // 只在「GET /api/file」上加 Content-Disposition：浏览器拿到 attachment 就必然保存，
-  // 不再依赖前端的 `download` 属性（某些入口不设它 → Chrome 会**显示**字节 ≈ 乱码）。
-  let wantAttachment = false;
-  let fileName = "download";
+  // 请求头先缓冲：要判断是不是 /api/file（决定是否改写）
   let reqBuffer = Buffer.alloc(0);
   let reqHeadDone = false;
-  let resBuffer = Buffer.alloc(0);
-  let resHeadDone = false;
   let upstreamReady = false;
   const pending = [];
-
-  const flushPending = () => { for (const chunk of pending.splice(0)) upstream.write(chunk); };
+  const flush = () => { for (const chunk of pending.splice(0)) first.write(chunk); };
+  first.on("connect", () => { upstreamReady = true; flush(); });
 
   client.on("data", (chunk) => {
-    if (reqHeadDone) {
-      if (upstreamReady) upstream.write(chunk); else pending.push(chunk);
-      return;
-    }
+    if (reqHeadDone) { if (upstreamReady) first.write(chunk); else pending.push(chunk); return; }
     reqBuffer = Buffer.concat([reqBuffer, chunk]);
     const end = findHeadEnd(reqBuffer);
     if (end === -1) {
-      if (reqBuffer.length > 65536) { // 头异常大，放弃改写，原样转发
+      if (reqBuffer.length > 65536) {
         reqHeadDone = true;
-        if (upstreamReady) upstream.write(reqBuffer); else pending.push(reqBuffer);
+        if (upstreamReady) first.write(reqBuffer); else pending.push(reqBuffer);
         reqBuffer = Buffer.alloc(0);
       }
       return;
     }
     let head = reqBuffer.subarray(0, end).toString("latin1");
-    const line = /^(GET|HEAD) (\S+)/u.exec(head);
-    if (line !== null && /\/api\/file(?:\?|$)/u.test(line[2])) {
-      wantAttachment = true;
-      fileName = filenameFromRequest(head);
-      // 强制每个响应各用一条连接：/api/file 会先 302（补 v 参数）再 200，
-      // keep-alive 下两个响应挤在同一连接里，按连接记的状态会漏掉第二个。
-      head = head.split("\r\n").filter((l) => !/^connection:/iu.test(l)).join("\r\n");
-      head += "\r\nConnection: close";
+    rawHead = head;
+    const line = /^(GET|HEAD) (\S+) HTTP\/1\.[01]/u.exec(head);
+    if (line !== null) {
+      method = line[1];
+      requestPath = line[2];
+      hostHeader = /^host:[ \t]*(\S+)/imu.exec(head)?.[1] ?? hostHeader;
+      if (/\/api\/file(?:\?|$)/u.test(requestPath)) {
+        wantAttachment = true;
+        fileName = filenameFromRequest(head);
+        head = head.split("\r\n").filter((l) => !/^connection:/iu.test(l)).join("\r\n");
+        head += "\r\nConnection: close";
+      }
     }
     reqHeadDone = true;
     const rest = Buffer.concat([Buffer.from(head + "\r\n\r\n", "latin1"), reqBuffer.subarray(end + HEAD_END.length)]);
     reqBuffer = Buffer.alloc(0);
-    if (upstreamReady) upstream.write(rest); else pending.push(rest);
-  });
-
-  upstream.on("connect", () => {
-    upstreamReady = true;
-    flushPending();
-  });
-
-  upstream.on("data", (chunk) => {
-    if (!wantAttachment || resHeadDone) { client.write(chunk); return; }
-    resBuffer = Buffer.concat([resBuffer, chunk]);
-    const end = findHeadEnd(resBuffer);
-    if (end === -1) return;
-    const head = resBuffer.subarray(0, end).toString("latin1");
-    const status = Number(/^HTTP\/1\.[01] (\d{3})/u.exec(head)?.[1] ?? 0);
-    let outHead = head;
-    if (status === 200 && !/content-disposition:/iu.test(head)) {
-      const encoded = encodeURIComponent(fileName).replace(/'/gu, "%27");
-      outHead += `\r\nContent-Disposition: attachment; filename*=UTF-8''${encoded}`;
-    }
-    resHeadDone = true;
-    const body = resBuffer.subarray(end + HEAD_END.length);
-    resBuffer = Buffer.alloc(0);
-    // head 切片时不含结尾的 CRLFCRLF —— 注入后必须自己补回去，否则正文会粘在头上
-    const separator = outHead === head ? HEAD_END : Buffer.from("\r\n\r\n", "latin1");
-    client.write(Buffer.concat([Buffer.from(outHead, "latin1"), separator, body]));
+    if (upstreamReady) first.write(rest); else pending.push(rest);
+    attach(first);
   });
 
   client.on("close", shutdown);
-  upstream.on("close", shutdown);
 });
-
-// 连接上限：超过就干净地拒掉，而不是把 fd 耗到 EMFILE（实测浏览器重连风暴会打满）
-server.maxConnections = 512;
 
 server.on("error", (error) => {
   if (error.code === "EMFILE") {
