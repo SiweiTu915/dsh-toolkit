@@ -59,7 +59,14 @@ if (DRY) { log(`会执行: bash ${RESTART}`); process.exit(0); }
 
 writeFileSync(LOCK, `${process.pid}\n`);
 try {
-  const r = spawnSync("/bin/bash", [RESTART], { encoding: "utf8", timeout: 180_000 });
+  // 这里跑在 launchd 里，PATH 很窄；dsh 的 shim 需要 node，必须显式补上，
+  // 否则 restart-web.sh 会以 "env: node: No such file or directory" 退出 1。
+  const path = `/usr/local/bin:/opt/homebrew/bin:${process.env.PATH ?? "/usr/bin:/bin:/usr/sbin:/sbin"}`;
+  const r = spawnSync("/bin/bash", [RESTART], {
+    encoding: "utf8",
+    timeout: 180_000,
+    env: { ...process.env, PATH: path },
+  });
   if (r.status === 0) {
     writeFileSync(STATE, `${ip}\n`);
     log(`✅ 已按新地址 ${ip} 重启 web`);

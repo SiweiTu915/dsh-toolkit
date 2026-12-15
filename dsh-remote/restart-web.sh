@@ -16,6 +16,17 @@
 
 set -uo pipefail
 
+# launchd 给的 PATH 只有 /usr/bin:/bin:/usr/sbin:/sbin，而 dsh 的 shim 是
+# `#!/usr/bin/env node`：被 ipwatch（launchd）调用时找不到 node，会以
+# "env: node: No such file or directory" 退出 1。所以先把 node 的位置补回来。
+export PATH="/usr/local/bin:/opt/homebrew/bin:${HOME}/.dsh/bin:${PATH:-/usr/bin:/bin:/usr/sbin:/sbin}"
+# 优先使用受管的独立 Node（~/.dsh/runtime/node）：
+# 0.3 要求 Node ^24.22.3，而系统 /usr/local/bin/node 可能更旧。
+# 独立 Node 不动系统，只影响本脚本起的 dsh。
+if [ -x "${HOME}/.dsh/runtime/node/bin/node" ]; then
+  export PATH="${HOME}/.dsh/runtime/node/bin:${PATH}"
+fi
+
 PORT="${1:-3080}"
 if [ "$PORT" = "--status" ]; then PORT=3080; STATUS_ONLY=1; else STATUS_ONLY=0; fi
 DSH_BIN="${DSH_BIN:-$HOME/.dsh/bin/dsh}"
