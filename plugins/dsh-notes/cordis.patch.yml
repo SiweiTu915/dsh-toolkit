@@ -1,0 +1,4 @@
+# 只做一件事：每轮把 agent-notes.md 注入系统提示（纯增量，不替换任何官方 provider）。
+- insert:
+    - id: notes
+      name: dsh-notes
