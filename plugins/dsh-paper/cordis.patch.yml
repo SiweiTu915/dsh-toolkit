@@ -1,0 +1,4 @@
+# 读论文取文工具（纯增量）：给模型一个比 web_fetch 更耐网络抖动的入口。
+- insert:
+    - id: paper
+      name: dsh-paper

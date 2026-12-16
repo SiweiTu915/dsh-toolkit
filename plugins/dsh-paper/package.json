@@ -1,0 +1,14 @@
+{
+  "name": "dsh-paper",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "读论文取文工具：OpenAlex 元数据 → arXiv HTML/ar5iv 全文 → PDF 断点续传 + 文本提取",
+  "main": "lib/index.js",
+  "exports": {
+    ".": { "default": "./lib/index.js" },
+    "./package.json": "./package.json"
+  },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
+  "engines": { "dsh": ">=0.2.1-rc.2" }
+}
