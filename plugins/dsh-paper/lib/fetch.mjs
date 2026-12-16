@@ -37,6 +37,78 @@ function cacheDirFor(arx, input) {
   return join(papersDir(), key);
 }
 
+
+/** 论文库文件（页面插件写的那个）：$DSH_HOME/storages/paper-library.json */
+export function libraryPath() {
+  const home = process.env.DSH_HOME ?? join(homedir(), ".dsh");
+  return join(home, "storages", "paper-library.json");
+}
+
+/** 读论文库条目（文件不存在或坏了就返回空数组，不影响取文）。 */
+export function loadLibraryEntries() {
+  try {
+    const d = JSON.parse(readFileSync(libraryPath(), "utf8"));
+    return Array.isArray(d?.entries) ? d.entries : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * 先在论文库里找：
+ *   · 有 arXiv 号 → 按编号精确匹配
+ *   · 自由文本（标题/作者）→ 标题精确/子串/词元匹配
+ * 返回 { entry, how } 或 null。只读，不写库。
+ */
+export function lookupLibrary(input) {
+  const arx = parseArxiv(input);
+  const entries = loadLibraryEntries();
+  if (entries.length === 0) return null;
+  if (arx) {
+    const hit = entries.find((e) => String(e.arxivId ?? "").toLowerCase() === arx.id.toLowerCase());
+    return hit ? { entry: hit, how: "arxiv" } : null;
+  }
+  const raw = String(input ?? "").trim();
+  if (raw === "" || /^https?:\/\//iu.test(raw)) return null;
+  const q = raw.toLowerCase();
+  const tokens = q.split(/\s+/u).filter(Boolean);
+  const norm = (v) => String(v ?? "").toLowerCase();
+  let best = null;
+  for (const e of entries) {
+    const title = norm(e.title);
+    const hay = `${title} ${norm((e.authors ?? []).join(" "))} ${norm(e.arxivId)}`;
+    let score = 0;
+    if (title === q) score = 100;
+    else if (title.includes(q)) score = 80;
+    else if (tokens.length > 0 && tokens.every((t) => title.includes(t))) score = 60;
+    else if (tokens.length > 0 && tokens.every((t) => hay.includes(t))) score = 40;
+    if (score > 0 && (best === null || score > best.score)) best = { entry: e, score };
+  }
+  return best === null ? null : { entry: best.entry, how: "text" };
+}
+
+/**
+ * OpenAlex 搜索（自由文本 → 论文，再取其 arXiv 编号）。
+ * 只有库/缓存没命中且输入不是编号/URL 时才会走到这里。
+ */
+export async function openAlexSearch(query) {
+  try {
+    const url = `https://api.openalex.org/works?search=${encodeURIComponent(String(query))}&per-page=5`;
+    const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
+    if (!res.ok) return [];
+    const d = await res.json();
+    return (d.results ?? []).map((w) => ({
+      title: w.title ?? "",
+      year: w.publication_year ?? null,
+      doi: w.doi ?? null,
+      authors: (w.authorships ?? []).map((a) => a.author?.display_name).filter(Boolean),
+      abstract: abstractFromInvertedIndex(w.abstract_inverted_index),
+      arxivId: /arxiv\.org\/abs\/([0-9]{4}\.[0-9]{4,5})/iu.exec(w.ids?.arxiv ?? "")?.[1] ?? null,
+    }));
+  } catch {
+    return [];
+  }
+}
 /** 起一个命令，拿 stdout/stderr（异步，不阻塞事件循环）。 */
 function run(cmd, args, { timeoutMs = 120_000, maxBuffer = 64 * 1024 * 1024 } = {}) {
   return new Promise((resolve) => {
@@ -187,17 +259,50 @@ export async function extractPdfText(pdfPath, { timeoutMs = 180_000 } = {}) {
  * @returns {{ok:boolean, message:string, meta?:object, text?:string, cacheDir?:string, source?:string}}
  */
 export async function fetchPaper(input, { refresh = false, allowPdf = true } = {}) {
-  const arx = parseArxiv(input);
-  const cacheDir = cacheDirFor(arx, input);
-  const textFile = join(cacheDir, "fulltext.txt");
-  const metaFile = join(cacheDir, "meta.json");
+  const rawInput = String(input ?? "").trim();
+  let arx = parseArxiv(rawInput);
+  let searchNote = "";
+
+  // ① 论文库优先：库里已有的同一篇（按 arXiv 号 / 标题 / 作者）直接命中，不联网。
+  const libHit = lookupLibrary(rawInput);
+  if (libHit !== null && arx === null && libHit.entry?.arxivId) {
+    arx = { id: String(libHit.entry.arxivId), version: "" };
+  }
+
+  // ② 缓存目录：库里的 cacheId 优先（同一篇不产生第二份缓存）。
+  let cacheDir = libHit !== null && libHit.entry?.cacheId
+    ? join(papersDir(), libHit.entry.cacheId)
+    : cacheDirFor(arx, rawInput);
+  let textFile = join(cacheDir, "fulltext.txt");
+  let metaFile = join(cacheDir, "meta.json");
   try { mkdirSync(cacheDir, { recursive: true }); } catch { /* 尽力 */ }
 
   if (!refresh && existsSync(textFile) && statSync(textFile).size > 500) {
     const text = readFileSync(textFile, "utf8");
     let meta = {};
     try { meta = JSON.parse(readFileSync(metaFile, "utf8")); } catch { /* 无 meta 也能用 */ }
-    return { ok: true, message: `（缓存命中）${meta.title ?? ""}`, meta, text, cacheDir, source: meta.source ?? "cache" };
+    const how = libHit !== null ? "论文库命中" : "缓存命中";
+    return { ok: true, message: `（${how}）${meta.title ?? ""}`, meta, text, cacheDir, source: meta.source ?? "cache", cached: true, fromLibrary: libHit !== null };
+  }
+
+  // ③ 库里/缓存没命中：自由文本（标题/作者）用 OpenAlex 搜索解析成 arXiv 编号，再联网取文。
+  if (arx === null && !/^https?:\/\//iu.test(rawInput)) {
+    const hits = await openAlexSearch(rawInput);
+    const hit = hits.find((h) => h.arxivId);
+    if (hit) {
+      arx = { id: hit.arxivId, version: "" };
+      searchNote = `（搜索命中：${hit.title}）`;
+      cacheDir = cacheDirFor(arx, rawInput);
+      textFile = join(cacheDir, "fulltext.txt");
+      metaFile = join(cacheDir, "meta.json");
+      try { mkdirSync(cacheDir, { recursive: true }); } catch { /* 尽力 */ }
+      if (!refresh && existsSync(textFile) && statSync(textFile).size > 500) {
+        const text = readFileSync(textFile, "utf8");
+        let meta = {};
+        try { meta = JSON.parse(readFileSync(metaFile, "utf8")); } catch { /* 无 meta 也能用 */ }
+        return { ok: true, message: `（缓存命中）${meta.title ?? ""}${searchNote}`, meta, text, cacheDir, source: meta.source ?? "cache", cached: true, fromLibrary: false };
+      }
+    }
   }
 
   // 元数据
@@ -240,9 +345,9 @@ export async function fetchPaper(input, { refresh = false, allowPdf = true } = {
     else return { ok: false, message: `取文失败：${r.error}`, cacheDir };
   }
 
-  if (!text) return { ok: false, message: "没拿到正文（HTML/ar5iv 都没有，PDF 也没下完）", meta, cacheDir, source };
+  if (!text) return { ok: false, message: `没拿到正文（HTML/ar5iv 都没有，PDF 也没下完）${searchNote}`, meta, cacheDir, source };
   writeFileSync(textFile, text, "utf8");
   if (meta) writeFileSync(metaFile, JSON.stringify({ ...meta, source }, null, 2), "utf8");
   if (!meta) meta = { title: input, authors: [], year: null, abstract: "", source };
-  return { ok: true, message: `已取到（来源：${source}，${text.length} 字符）`, meta, text, cacheDir, source };
+  return { ok: true, message: `已取到（来源：${source}，${text.length} 字符）${searchNote}`, meta, text, cacheDir, source, cached: false };
 }

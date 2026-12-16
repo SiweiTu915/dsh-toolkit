@@ -34,12 +34,14 @@ async function loadTools() {
 }
 
 export const DESCRIPTION = `取一篇论文的正文（比 web_fetch 耐网络抖动，支持 PDF）。
-- input: arXiv 编号（1706.03762）、arXiv URL，或任意论文页面 URL
-- refresh: 忽略缓存重新取（默认 false）
+
+**先查论文库、再联网**：库里/缓存里已有的同一篇会直接命中（不联网），避免重复抓取。
+- input: arXiv 编号（1706.03762）、arXiv/论文 URL，或**标题关键词**（先在论文库里找，没找到再用 OpenAlex 搜索解析成 arXiv 编号）
+- refresh: 忽略库/缓存重新取（默认 false；只有确实要更新时才用）
 - allowPdf: HTML/ar5iv 都没有时是否退回 PDF 下载（默认 true；很慢，可能几分钟）
 
-返回：标题/作者/摘要 + 正文落盘路径。正文不直接塞进结果 —— 用 read 工具读那个路径
-（带 offset/limit），需要哪段读哪段。`;
+返回：命中来源（论文库/缓存/联网）+ 标题/作者/摘要 + 正文落盘路径。正文不直接塞进结果 ——
+用 read 工具读那个路径（带 offset/limit），需要哪段读哪段。`;
 
 // 注：**不是** JSON Schema 的写法 —— DSH 的 parameters 是「属性名 → 值 schema」的映射，
 // required 写在属性上；output 是 { schema, render }（schema 是单个值 schema）。
@@ -81,7 +83,11 @@ export function apply(ctx) {
             });
             if (!r.ok) return { ok: false, message: r.message };
             const m = r.meta ?? {};
+            const hitNote = r.cached === true
+              ? `命中：${r.fromLibrary === true ? "论文库" : "缓存"}（未联网）`
+              : "命中：联网取文";
             const lines = [
+              hitNote,
               `标题：${m.title ?? "（未知）"}`,
               `作者：${(m.authors ?? []).slice(0, 8).join(", ")}${(m.authors ?? []).length > 8 ? " …" : ""}`,
               `年份：${m.year ?? "?"}　引用：${m.citedBy ?? "?"}　来源：${r.source}`,
