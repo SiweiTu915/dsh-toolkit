@@ -390,7 +390,11 @@ async function startDirect(s) {
     stdio = ["ignore", fd, fd];
   } catch { /* 打不开日志就退回 ignore */ }
   // --no-open:面板托管实例不该弹浏览器窗口(每次重启都弹很烦)
-  const child = spawn(process.execPath, [bin, "web", "--port", String(s.dshPort), "--no-open"], {
+    // 用受管的 Node（~/.dsh/runtime/node）而不是面板自己的 process.execPath：
+    // 面板是旧 Node 起的，而 DSH 0.3 要求 ^24.22.3。没有受管 Node 才退回原样。
+    const managedNode = join(homedir(), ".dsh", "runtime", "node", "bin", "node");
+    const nodeBin = existsSync(managedNode) ? managedNode : process.execPath;
+  const child = spawn(nodeBin, [bin, "web", "--port", String(s.dshPort), "--no-open"], {
     stdio,
     detached: true,
     env: { ...process.env, DSH_HOME: dshHome },

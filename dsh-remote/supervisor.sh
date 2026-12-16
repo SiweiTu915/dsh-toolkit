@@ -13,7 +13,9 @@ LOG="$LOG_DIR/supervisor.log"
 log() { echo "[$(date '+%F %T')] $*" >> "$LOG"; }
 
 # launchd 环境 PATH 很精简(nvm 的 node 不在里面),显式解析 node 绝对路径
-NODE_BIN="$(command -v node 2>/dev/null || true)"
+# 优先受管 Node（~/.dsh/runtime/node）—— DSH 0.3 要求 ^24.22.3
+NODE_BIN="$HOME/.dsh/runtime/node/bin/node"
+[ -x "$NODE_BIN" ] || NODE_BIN="$(command -v node 2>/dev/null || true)"
 if [ -z "$NODE_BIN" ]; then
   for c in "$HOME"/.nvm/versions/node/*/bin/node /usr/local/bin/node /opt/homebrew/bin/node /usr/bin/node; do
     if [ -x "$c" ]; then NODE_BIN="$c"; break; fi
