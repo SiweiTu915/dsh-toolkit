@@ -9,7 +9,7 @@
  * 结果缓存到 $DSH_HOME/cache/papers/<slug>/，同一篇不重复下。
  */
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -222,9 +222,12 @@ export async function downloadPdf(url, dest, { rounds = 8, perRoundSec = 50, tot
   let lastErr = "";
   for (let i = 0; i < rounds; i += 1) {
     if (Date.now() - start > totalMs) { lastErr ||= "总时长超限"; break; }
+    // 注意：**不能**加 curl 的 --retry —— 实测它重试时会把文件截断、从 0 重下
+    // （大小 561K→712K→184K 这样回跳，永远下不完）。重试由外面的循环用新的
+    // curl -C - 来做：实测能正确 206 续传（Range 从当前文件末尾开始）。
     const r = await run("curl", [
       "-4", "-sS", "-L", "-A", "Mozilla/5.0", "-C", "-",
-      "--max-time", String(perRoundSec), "--retry", "2", "--retry-delay", "1", "-o", dest, url,
+      "--max-time", String(perRoundSec), "-o", dest, url,
     ], { timeoutMs: (perRoundSec + 10) * 1000 });
     if (r.code === 0) {
       return { ok: true, bytes: existsSync(dest) ? statSync(dest).size : 0, rounds: i + 1, error: "" };
@@ -241,6 +244,108 @@ export async function downloadPdf(url, dest, { rounds = 8, perRoundSec = 50, tot
 }
 
 /** 用本机 swift 脚本（PDFKit）提取 PDF 文本。 */
+/** HEAD 拿总大小 + 是否支持 Range。 */
+async function headInfo(url) {
+  const r = await run("curl", ["-4", "-sSI", "-L", "--max-time", "15", "-A", "Mozilla/5.0", url], { timeoutMs: 20000 });
+  if (r.code !== 0) return null;
+  const picks = [...r.stdout.matchAll(/content-length:\s*(\d+)/giu)];
+  const last = picks.length > 0 ? picks[picks.length - 1] : null;
+  return { total: last ? Number(last[1]) : 0, ranges: /accept-ranges:\s*bytes/iu.test(r.stdout) };
+}
+
+/**
+ * 多连接分块下载 PDF。
+ *
+ * 为什么：这台机到 arXiv 单连接只有 ~10KB/s，但实测 4 个并发 range 合计 ~150KB/s
+ * （单连接被限速/链路抖动）。2.2MB 的 PDF 单流要十几分钟，分块后几十秒。
+ *
+ * 特性：复用已有「从 0 起的合法前缀」；每块独立重试续传；完成后拼接并校验大小与 %%EOF。
+ * 不支持 Range 或失败时返回 { ok:false, fallback:true }，调用方退回单流。
+ */
+export async function downloadPdfChunked(url, dest, { workers = 6, chunkSize = 262144, perAttemptSec = 30, totalMs = 300_000 } = {}) {
+  const head = await headInfo(url);
+  if (!head || !head.total || !head.ranges) {
+    return { ok: false, fallback: true, bytes: 0, error: "服务器不支持 Range" };
+  }
+  const total = head.total;
+  const start = Date.now();
+  // 复用已有前缀（从 0 开始、PDF 头正确、大小 < total）
+  let have = 0;
+  if (existsSync(dest)) {
+    try {
+      const s = statSync(dest).size;
+      if (s > 0 && s < total && readFileSync(dest).subarray(0, 5).toString("latin1") === "%PDF-") have = s;
+    } catch { have = 0; }
+  }
+  const remain = total - have;
+  const nChunks = Math.max(1, Math.ceil(remain / chunkSize));
+  const partDir = dest + ".parts";
+  try { rmSync(partDir, { recursive: true, force: true }); mkdirSync(partDir, { recursive: true }); } catch { /* 尽力 */ }
+
+  async function fetchChunk(index) {
+    const cFrom = have + index * chunkSize;
+    const cTo = Math.min(total - 1, cFrom + chunkSize - 1);
+    const len = cTo - cFrom + 1;
+    const file = join(partDir, `part-${String(index).padStart(3, "0")}`);
+    let done = 0;
+    for (let attempt = 0; attempt < 10 && done < len; attempt += 1) {
+      if (Date.now() - start > totalMs) break;
+      const from = cFrom + done;
+      const tmp = `${file}.tmp`;
+      const r = await run("curl", [
+        "-4", "-sS", "-L", "-A", "Mozilla/5.0", "-r", `${from}-${cTo}`,
+        "--max-time", String(perAttemptSec), "-o", tmp, url,
+      ], { timeoutMs: (perAttemptSec + 10) * 1000 });
+      let add = 0;
+      try { add = statSync(tmp).size; } catch { add = 0; }
+      if (add > len - done) add = len - done;
+      if (add > 0) {
+        // 哪怕这次超时了，拿到的字节也是从 from 开始的正确前缀 → 接上，下次从新位置接着下
+        appendFileSync(file, readFileSync(tmp));
+        done += add;
+      } else if (r.code === 0) {
+        break;
+      }
+    }
+    return { file, len, done };
+  }
+
+  let next = 0;
+  const results = new Array(nChunks);
+  const worker = async () => {
+    while (true) {
+      const index = next;
+      next += 1;
+      if (index >= nChunks) return;
+      results[index] = await fetchChunk(index);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(workers, nChunks) }, () => worker()));
+
+  const got = results.reduce((sum, r) => sum + (r ? r.done : 0), 0);
+  if (got < remain) {
+    // 没下完：保留已有前缀（dest 不动），已下的块清掉，下次重来
+    try { rmSync(partDir, { recursive: true, force: true }); } catch { /* 尽力 */ }
+    return { ok: false, bytes: have + got, error: `分块未下完（${have + got}/${total}）` };
+  }
+
+  // 拼接：dest 前缀 + 各块 → dest.tmp → rename
+  const outTmp = `${dest}.merging`;
+  const fd = openSync(outTmp, "w");
+  try {
+    if (have > 0) writeSync(fd, readFileSync(dest).subarray(0, have));
+    for (let i = 0; i < nChunks; i += 1) writeSync(fd, readFileSync(results[i].file));
+  } finally {
+    closeSync(fd);
+  }
+  renameSync(outTmp, dest);
+  try { rmSync(partDir, { recursive: true, force: true }); } catch { /* 尽力 */ }
+  const size = statSync(dest).size;
+  const tail = readFileSync(dest).subarray(-2048).toString("latin1");
+  if (size === total && tail.includes("%%EOF")) return { ok: true, bytes: size, error: "" };
+  return { ok: false, bytes: size, error: `拼接校验失败（${size}/${total}）` };
+}
+
 export async function extractPdfText(pdfPath, { timeoutMs = 180_000 } = {}) {
   const home = process.env.DSH_HOME ?? join(homedir(), ".dsh");
   const script = join(home, "extract_pdf.swift");
@@ -333,7 +438,9 @@ export async function fetchPaper(input, { refresh = false, allowPdf = true } = {
     if (pick !== null) { text = pick.text; source = pick.source; }
     if (!text && allowPdf) {
       const pdf = join(cacheDir, "paper.pdf");
-      const d = await downloadPdf(`https://arxiv.org/pdf/${arx.id}${arx.version}`, pdf);
+      // 优先分块并行（实测快约 10 倍）；不支持/失败再退回单流续传。
+      let d = await downloadPdfChunked(`https://export.arxiv.org/pdf/${arx.id}${arx.version}`, pdf, { workers: 6, totalMs: 180000 });
+      if (!d.ok) d = await downloadPdf(`https://arxiv.org/pdf/${arx.id}${arx.version}`, pdf);
       if (d.ok) {
         const e = await extractPdfText(pdf);
         if (e.ok) { text = e.text; source = "pdf"; }
