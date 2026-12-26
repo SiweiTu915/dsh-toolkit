@@ -130,8 +130,17 @@ if [ -n "$LOCAL_IPS" ]; then
 else
   echo "  (没有非回环地址，只监听回环)"
 fi
+# 公布给「远程连接」（二维码 / 跨设备登录）的地址：必须是别的设备能访问的**非回环**地址，
+# 且要在上面的 --trusted-host 里。不给 --public-url 时 DSH 把监听地址 127.0.0.1 当公布地址，
+# 设置→远程连接 就会显示「当前地址无法用于跨设备登录。请用另一台设备能访问的地址重新启动服务」。
+# 实际监听仍在回环，局域网由 lan-forward(0.0.0.0) 转发过来，所以对外地址就是 http://<LAN_IP>:<PORT>/。
+PUBLIC_ARGS=()
+if [ -n "$LAN_IP" ]; then
+  PUBLIC_ARGS=(--public-url "http://${LAN_IP}:${PORT}/")
+  echo "  公布地址(--public-url): http://${LAN_IP}:${PORT}/  (远程连接/二维码用)"
+fi
 
-nohup "$DSH_BIN" web --port "$PORT" "${TRUST_ARGS[@]}" >"$LOG" 2>&1 &
+nohup "$DSH_BIN" web --port "$PORT" "${TRUST_ARGS[@]}" "${PUBLIC_ARGS[@]}" >"$LOG" 2>&1 &
 NEW_PID=$!
 echo "  pid: $NEW_PID"
 
