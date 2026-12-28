@@ -210,7 +210,13 @@ async function startDirect(s) {
   const child = spawn(process.execPath, args, {
     stdio,
     detached: true,
-    env: { ...process.env, DSH_HOME: dshHome },
+    // 与 panel.mjs 的 startDirect 保持一致：DSH 0.4 会话全文索引预热遇到超大历史
+    // 会话时需要更多堆（默认 ~2 GB 会 OOM）。只抬高上限、不预占。
+    env: {
+      ...process.env,
+      DSH_HOME: dshHome,
+      NODE_OPTIONS: [process.env.NODE_OPTIONS, "--max-old-space-size=5120"].filter(Boolean).join(" "),
+    },
   });
   child.unref();
   pids[s.name] = child.pid;

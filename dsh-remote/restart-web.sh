@@ -140,6 +140,9 @@ if [ -n "$LAN_IP" ]; then
   echo "  公布地址(--public-url): http://${LAN_IP}:${PORT}/  (远程连接/二维码用)"
 fi
 
+# DSH 0.4 的会话全文索引在首次预热时会把超大历史会话整段读进内存（默认 ~2 GB 堆会 OOM，
+# 2026-12-28 的 3090 反复崩溃即此）。只抬高上限、不预占；索引建成后后续启动是增量的。
+export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--max-old-space-size=5120"
 nohup "$DSH_BIN" web --port "$PORT" "${TRUST_ARGS[@]}" "${PUBLIC_ARGS[@]}" >"$LOG" 2>&1 &
 NEW_PID=$!
 echo "  pid: $NEW_PID"

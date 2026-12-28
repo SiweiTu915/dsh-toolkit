@@ -397,7 +397,14 @@ async function startDirect(s) {
   const child = spawn(nodeBin, [bin, "web", "--port", String(s.dshPort), "--no-open"], {
     stdio,
     detached: true,
-    env: { ...process.env, DSH_HOME: dshHome },
+    // DSH 0.4 的会话全文索引在首次预热时会把超大历史会话整段读进内存，
+    // 默认 ~2 GB 堆会在启动后一分钟左右 OOM（2026-12-28 的 3090 反复崩溃）。
+    // 只抬高上限、不预占；索引建成后后续启动是增量更新。机器 8 GB，取 5 GB 上限。
+    env: {
+      ...process.env,
+      DSH_HOME: dshHome,
+      NODE_OPTIONS: [process.env.NODE_OPTIONS, "--max-old-space-size=5120"].filter(Boolean).join(" "),
+    },
   });
   child.unref();
   if (fd !== null) { try { closeSync(fd); } catch { /* 已关 */ } }
