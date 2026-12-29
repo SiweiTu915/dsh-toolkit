@@ -1,0 +1,231 @@
+--- a/lib/client.js
++++ b/lib/client.js
+@@ -499,8 +499,8 @@
+   }
+   return false;
+ }
+-function getInputImageIdsCompat(inputState) {
+-  if (!inputState) return [];
++function getInputAttachmentIds(inputState) {
++  if (!inputState) return null;
+   if (Array.isArray(inputState.attachmentIds)) return inputState.attachmentIds.slice();
+   if (Array.isArray(inputState.imageIds)) return inputState.imageIds.slice();
+   if (inputState.state && typeof inputState.state.getSnapshot === "function") {
+@@ -513,7 +513,48 @@
+     } catch (e) {
+     }
+   }
+-  return [];
++  return null;
++}
++function getInputImageIdsCompat(inputState) {
++  var ids = getInputAttachmentIds(inputState);
++  return ids === null ? [] : ids;
++}
++function getDraftAttachmentNames(sessionId, ids) {
++  var names = [];
++  try {
++    var conv = serviceRefs.conversation;
++    if (sessionId && serviceRefs.sessions && typeof serviceRefs.sessions.scope === "function") {
++      var scope = serviceRefs.sessions.scope(sessionId);
++      if (scope && typeof scope.get === "function") {
++        var scoped = scope.get("conversation");
++        if (scoped) conv = scoped;
++      }
++    }
++    if (conv && conv.draftAttachments && typeof conv.draftAttachments.get === "function" && Array.isArray(ids)) {
++      for (var i = 0; i < ids.length; i++) {
++        var item = conv.draftAttachments.get(ids[i]);
++        var name = item && (item.file && item.file.name || item.attachment && item.attachment.name) || "";
++        if (name) names.push(name);
++      }
++    }
++  } catch (e) {
++  }
++  return names;
++}
++function filterAttachRefsByNames(refs, names) {
++  if (!Array.isArray(refs)) return [];
++  var remaining = Array.isArray(names) ? names.slice() : [];
++  var out = [];
++  for (var i = 0; i < refs.length; i++) {
++    var ref = refs[i];
++    if (!ref) continue;
++    var idx = remaining.indexOf(ref.name || "");
++    if (idx !== -1) {
++      remaining.splice(idx, 1);
++      out.push(ref);
++    }
++  }
++  return out;
+ }
+ function createModelSel(ctx) {
+   return {
+@@ -1476,6 +1517,7 @@
+ var cachedEditMsg = {};
+ var latestInputImageIds = [];
+ var cachedRebuiltFiles = {};
++var recallRebuildPromises = {};
+ var stagedSessionFiles = /* @__PURE__ */ new Map();
+ function setBoundedObjectKey(obj, key, val, maxKeys) {
+   if (!obj || !key) return;
+@@ -1639,26 +1681,30 @@
+     for (let i = 0; i < ids.length; i++) latestInputImageIds.push(ids[i]);
+   }
+ }
+-function collectOutgoingFiles(sessionId, inputState) {
+-  var collected = [];
++async function collectOutgoingFiles(sessionId, inputState, props) {
++  // 输入框附件状态可读时，以用户当前保留的附件为准：
++  // 撤回确认后重建的附件可能被用户删掉，不能再用缓存文件“兜底”，否则会把删掉的附件又发出去。
++  var ids = null;
+   try {
+-    var ids = getInputImageIdsCompat(inputState);
+-    var conv = serviceRefs.conversation;
+-    if (ids.length > 0 && conv && conv.draftAttachments && typeof conv.draftAttachments.get === "function") {
+-      for (var i = 0; i < ids.length; i++) {
+-        var item = conv.draftAttachments.get(ids[i]);
+-        if (item && item.file instanceof File) {
+-          collected.push(item.file);
+-        }
+-      }
+-    }
++    ids = getInputAttachmentIds(inputState);
+   } catch (e) {
+-    log("warn", "attach", "\u4ECE\u8F93\u5165\u6846\u8349\u7A3F\u6536\u96C6 File \u5931\u8D25", { err: String(e && e.message ? e.message : e) });
++    ids = null;
+   }
+-  if (collected.length === 0 && sessionId && cachedRebuiltFiles[sessionId] && cachedRebuiltFiles[sessionId].length > 0) {
+-    collected = cachedRebuiltFiles[sessionId].slice();
++  if (ids !== null) {
++    if (ids.length === 0) return [];
++    try {
++      var liveFiles = await extractBottomDraftFiles(sessionId, ids, props || {}, []);
++      if (liveFiles.length > 0) return liveFiles;
++    } catch (eLive) {
++      log("warn", "attach", "\u4ECE\u5F53\u524D\u8F93\u5165\u6846\u9644\u4EF6\u6536\u96C6 File \u5931\u8D25", { err: String(eLive && eLive.message ? eLive.message : eLive) });
++    }
++    return [];
+   }
+-  return collected;
++  // 旧宿主读不到输入框附件状态时才退回缓存（避免静默丢附件）。
++  if (sessionId && cachedRebuiltFiles[sessionId] && cachedRebuiltFiles[sessionId].length > 0) {
++    return cachedRebuiltFiles[sessionId].slice();
++  }
++  return [];
+ }
+ function stageOutgoingFiles(targetSessionId, files) {
+   if (!targetSessionId || !Array.isArray(files) || files.length === 0) return;
+@@ -5725,8 +5771,14 @@
+         }
+         try {
+           if (rcAt.length > 0) {
+-            rebuildDraftAttachments(rcAt, props, sessionId, true).then(function(n) {
++            var rbPromise = rebuildDraftAttachments(rcAt, props, sessionId, true);
++            recallRebuildPromises[sessionId] = rbPromise;
++            rbPromise.then(function(n) {
+               log("info", "attach", "\u64A4\u56DE\u786E\u8BA4\u540E\u8F93\u5165\u6846\u56FE\u9884\u89C8\u91CD\u5EFA", { count: n, total: rcAt.length });
++            }).catch(function(eRb1) {
++              log("warn", "attach", "\u64A4\u56DE\u786E\u8BA4\u540E\u8F93\u5165\u6846\u56FE\u9884\u89C8\u91CD\u5EFA\u5931\u8D25", { err: String(eRb1 && eRb1.message ? eRb1.message : eRb1) });
++            }).finally(function() {
++              if (recallRebuildPromises[sessionId] === rbPromise) delete recallRebuildPromises[sessionId];
+             });
+           }
+         } catch (e) {
+@@ -5820,8 +5872,14 @@
+           }
+           try {
+             if (rcAt2.length > 0) {
+-              rebuildDraftAttachments(rcAt2, props, sessionId, true).then(function(n) {
++              var rbPromise2 = rebuildDraftAttachments(rcAt2, props, sessionId, true);
++              recallRebuildPromises[sessionId] = rbPromise2;
++              rbPromise2.then(function(n) {
+                 log("info", "attach", "\u76F4\u63A5\u64A4\u56DE\u540E\u8F93\u5165\u6846\u56FE\u9884\u89C8\u91CD\u5EFA", { count: n, total: rcAt2.length });
++              }).catch(function(eRb2) {
++                log("warn", "attach", "\u76F4\u63A5\u64A4\u56DE\u540E\u8F93\u5165\u6846\u56FE\u9884\u89C8\u91CD\u5EFA\u5931\u8D25", { err: String(eRb2 && eRb2.message ? eRb2.message : eRb2) });
++              }).finally(function() {
++                if (recallRebuildPromises[sessionId] === rbPromise2) delete recallRebuildPromises[sessionId];
+               });
+             }
+           } catch (eAt2) {
+@@ -6454,6 +6512,18 @@
+           if (data.pending.type === "recall" && props.inputActions && typeof props.inputActions.setDraft === "function") {
+             props.inputActions.setDraft(data.pending.draftText);
+           }
++          if (data.pending.type === "recall" && Array.isArray(data.pending.attachRefs) && data.pending.attachRefs.length > 0) {
++            try {
++              if (getInputImageIdsCompat(props.inputState).length === 0) {
++                pruneInputImagesCompat(props.inputActions, []);
++                rebuildDraftAttachments(data.pending.attachRefs, props, sessionId, true).then(function(rebuiltCount) {
++                  log("info", "attach", "\u5F02\u5E38\u9000\u51FA\u6062\u590D\uFF1A\u6309\u5F85\u5904\u7406\u64A4\u56DE\u91CD\u5EFA\u9644\u4EF6", { count: rebuiltCount, total: data.pending.attachRefs.length });
++                });
++              }
++            } catch (eRecAtt) {
++              log("warn", "attach", "\u5F02\u5E38\u9000\u51FA\u6062\u590D\u91CD\u5EFA\u9644\u4EF6\u5931\u8D25", { err: String(eRecAtt && eRecAtt.message ? eRecAtt.message : eRecAtt) });
++            }
++          }
+           log("info", "backup", "\u5F02\u5E38\u9000\u51FA\u6062\u590D\uFF1A\u4ECE\u6587\u4EF6\u5907\u4EFD\u6062\u590D\u8349\u7A3F", { sessionId, type: data.pending.type });
+         }
+       }).catch(function() {
+@@ -6628,12 +6698,49 @@
+     }
+     try {
+       var sid = props.sessionId;
++      // 撤回确认后的附件重建是异步的：等它落地再读输入框，避免用户立刻点发送时把尚未重建的附件当成“已删除”
++      try {
++        if (recallRebuildPromises[sid]) await recallRebuildPromises[sid];
++      } catch (eWaitRebuild) {
++      }
+       var sendText = readCurrentComposerText(p.draftText, props);
+       var msel = props.modelSel ? props.modelSel.capture(sid) : null;
+       log("info", "recall", "\u53D1\u9001\u5185\u5BB9\uFF08\u4FEE\u6539\u540E\uFF09", { sendLen: sendText.length, modelSel: !!msel });
+-      var outgoingFiles = collectOutgoingFiles(sid, props.inputState);
+-      var imgIds = getInputImageIdsCompat(props.inputState);
+-      log("info", "attach", "\u64A4\u56DE\u6536\u96C6\u5B8C\u6210\uFF08\u5F85\u53D1\u56FE\u7247\u4E0EID\uFF09", { fileCount: outgoingFiles.length, idCount: imgIds.length });
++      var inState = props._resolvedInputState !== void 0 ? props._resolvedInputState : props.inputState || null;
++      var liveAttachmentIds = getInputAttachmentIds(inState);
++      var imgIds = liveAttachmentIds === null ? [] : liveAttachmentIds;
++      var outgoingFiles = await collectOutgoingFiles(sid, inState, props);
++      log("info", "attach", "\u64A4\u56DE\u6536\u96C6\u5B8C\u6210\uFF08\u5F85\u53D1\u56FE\u7247\u4E0EID\uFF09", { fileCount: outgoingFiles.length, idCount: imgIds.length, stateKnown: liveAttachmentIds !== null });
++      // 只保留仍在输入框里的原附件引用：删掉的文件不能在自动发送/异常恢复时被 attachRefs 再补回来
++      var allAttachRefs = p && Array.isArray(p.attachRefs) ? p.attachRefs : [];
++      var keptAttachRefs = allAttachRefs;
++      if (liveAttachmentIds !== null) {
++        if (imgIds.length === 0) {
++          keptAttachRefs = [];
++        } else {
++          var keptNames = getDraftAttachmentNames(sid, imgIds);
++          if (keptNames.length > 0) {
++            keptAttachRefs = filterAttachRefsByNames(allAttachRefs, keptNames);
++          } else if (outgoingFiles.length > 0) {
++            keptAttachRefs = [];
++          }
++        }
++      }
++      if (keptAttachRefs.length !== allAttachRefs.length) {
++        var pendingKept = Object.assign({}, p, { attachRefs: keptAttachRefs, updatedAt: Date.now() });
++        writePending(sid, pendingKept);
++        try {
++          fetch("/bubble/backup", {
++            method: "POST",
++            headers: { "content-type": "application/json" },
++            body: JSON.stringify({ sessionId: sid, pending: pendingKept }),
++            keepalive: true
++          }).catch(function() {
++          });
++        } catch (eBk) {
++        }
++        log("info", "attach", "\u64A4\u56DE\u5F85\u53D1\u9644\u4EF6\u5DF2\u540C\u6B65\u4E3A\u5F53\u524D\u8F93\u5165\u6846\u9009\u62E9", { kept: keptAttachRefs.length, original: allAttachRefs.length, fileCount: outgoingFiles.length });
++      }
+       var localB = computeRecallBoundary(props, p.targetSeq);
+       var boundary = null;
+       var isNoBoundary = false;
+@@ -6738,7 +6845,7 @@
+           draftText: sendText,
+           t: Date.now(),
+           imageIds: imgIds,
+-          attachRefs: p && Array.isArray(p.attachRefs) ? p.attachRefs : [],
++          attachRefs: keptAttachRefs,
+           sel: msel,
+           stagedDraft: stagedDraftPayload
+         }));
