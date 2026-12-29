@@ -1,0 +1,44 @@
+function firstTokenTimeOfAssistantStream(stream){
+	if(!Array.isArray(stream))return;
+	const isTokenDelta=chunk=>{
+		if(!chunk)return false;
+		if(chunk.type===`text-delta`||chunk.type===`reasoning-delta`)return chunk.text!==``;
+		if(chunk.type===`tool-call-delta`)return chunk.argumentsDelta!==``||chunk.name!==void 0;
+		return false;
+	};
+	const runFirst=run=>{
+		if(!run||typeof run!==`object`)return;
+		if(run.type===`tool-call-chunks`&&run.name!==void 0)return run.time0;
+		const parts=run.type===`tool-call-chunks`?run.args:run.texts;
+		if(!Array.isArray(parts)||!Array.isArray(run.dt))return;
+		let time=run.time0;
+		for(let index=0;index<parts.length;index+=1){
+			if(index>0)time+=run.dt[index-1];
+			if(parts[index]!==``)return time;
+		}
+	};
+	for(const record of stream){
+		if(!record||typeof record!==`object`)continue;
+		const time=record.type===`chunk`?(isTokenDelta(record.chunk)?record.time:void 0):runFirst(record);
+		if(time!==void 0)return time;
+	}
+}
+function compactAssistantMessageForBrowser(event){
+	if(!event||event.type!==`assistant/message`)return event;
+	const data=event.data;
+	if(!data||typeof data!==`object`||!Array.isArray(data.stream))return event;
+	// 极少数无 data.usage 的中断消息仍保留 stream（token-meter 的 usage 兜底要用）；assistant/attempt 不动
+	if(data.usage==null)return event;
+	let firstTokenTime;
+	try{firstTokenTime=firstTokenTimeOfAssistantStream(data.stream)}catch(error){firstTokenTime=void 0}
+	const{stream:_stream,...rest}=data;
+	return{...event,data:{...rest,...firstTokenTime===void 0?{}:{firstTokenTime}}};
+}
+function compactWireRecord(record){
+	assertSessionWireEvent(record.event);
+	const event=compactAssistantMessageForBrowser(record.event);
+	return event===record.event?record:{...record,event};
+}
+function compactWireRecords(records){
+	return records.map(compactWireRecord);
+}
