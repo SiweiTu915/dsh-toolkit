@@ -35,4 +35,4 @@
   ```
 
   原始文件备份：`~/.dsh/backups/easyrewrite-310-fix-20261229T091136/client.js.orig`（sha256 `53b0277c…`）。
-- **验证记录**：`node --check` 通过；从补丁后的真实函数抽出跑 13 项逻辑断言（删光 / 留一个 / 留两个 / 注册表缺失 / 旧宿主回退 / 同名附件）全过；HMR 热加载 rev `c295d78979ea` → `f8c291d29064`，27 组 `boot-step` 全 `ok`、0 报错。UI 端到端复测见 `CHANGELOG.md` 对应条目。
+- **验证记录**：`node --check` 通过；`node patches/tests/easyrewrite-recall-attachments.test.mjs` 从补丁后的真实函数抽出跑 13 项逻辑断言（删光 / 留一个 / 留两个 / 注册表缺失 / 旧宿主回退 / 同名附件）全过；HMR 热加载 rev `c295d78979ea` → `f8c291d29064`，27 组 `boot-step` 全 `ok`、0 报错。UI 端到端复测见 `CHANGELOG.md` 对应条目。
